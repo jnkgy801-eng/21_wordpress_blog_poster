@@ -1543,6 +1543,8 @@ def cmd_bluesky(args: argparse.Namespace) -> int:
 # ============================================================== 計測レポート ====
 
 DISCORD_MAX = 1900   # Discord の本文上限は2000字。余裕を見る
+BLOCK_LABELS = {"empty": "UAなし", "tool": "ツール系", "preview": "プレビュー", "headless": "ヘッドレス",
+                "crawler": "クローラー名", "other": "その他"}
 
 
 def _num(value: Any) -> int:
@@ -1571,11 +1573,19 @@ def format_report(stats: dict[str, Any], days: int) -> str:
         f"・JS計測: 閲覧 {js_views:,} ／ 購入クリック {js_clicks:,}（クリック率 {_pct(js_clicks, js_views)}）",
         "　→ DMMレポートのクリック数が「転送」より大きく多い場合は、サイト外からの直接アクセス等を疑う",
     ]
-    for title, key in (("流入元別（転送）", "go_src"), ("設置場所別（転送）", "go_pos")):
+    for title, key in (("流入元別", "go_src"), ("設置場所別", "go_pos")):
         rows = [r for r in stats.get(key) or [] if _num(r.get("passed")) or _num(r.get("blocked"))]
-        if rows:
-            body = " / ".join(f"{r.get('k') or '-'} {_num(r.get('passed')):,}" for r in rows[:6])
-            lines.append(f"・{title}: {body}")
+        if rows:   # 「転送/遮断」の順。遮断だけの行も 0 と見間違えないよう両方を出す
+            body = " / ".join(f"{r.get('k') or '-'} {_num(r.get('passed')):,}/{_num(r.get('blocked')):,}" for r in rows[:6])
+            lines.append(f"・{title}（転送/遮断）: {body}")
+    kinds = [r for r in stats.get("go_block") or [] if _num(r.get("n"))]
+    if kinds:
+        body = " / ".join(f"{BLOCK_LABELS.get(str(r.get('k')), str(r.get('k')))} {_num(r.get('n')):,}" for r in kinds)
+        lines.append(f"・遮断の内訳: {body}")
+    samples = list((stats.get("blocked_ua") or {}).items())[-3:] if isinstance(stats.get("blocked_ua"), dict) else []
+    if samples:
+        lines.append("・ブラウザ風UAで遮断した例（普通のスマホ・PCのUAなら誤遮断を疑う）:")
+        lines += [f"　[{kind}] {str(ua)[:80]}" for ua, kind in samples]
     top = stats.get("top_items") or []
     if top:
         lines.append("・クリックの多い作品:")
