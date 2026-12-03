@@ -14,11 +14,11 @@ GitHub Actions ─(サイトの公開データ)─▶ 画像カード作成 ─�
 
 | ファイル | 役割 |
 |---|---|
-| `av_hub.py` | **本体（全機能）。** `sync` / `check` / `cats` / `intro` / `bluesky` / `indexnow` の6コマンド |
+| `av_hub.py` | **本体（全機能）。** `sync` / `check` / `cats` / `intro` / `bluesky` / `indexnow` / `report` の7コマンド |
 | `.github/workflows/av_hub.yml` | 全コマンドを実行する1本のワークフロー（定期実行＋手動実行） |
 | `content/categories.json` | 特化カテゴリ（ヘッダーのタブ）の定義 |
 | `content/genre_list.csv` / `actress_list.csv` | ジャンル紹介文 / 女優紹介文の記入用テンプレート |
-| `tests/test_av_hub.py` | テスト（ネットワーク不要） |
+| `tests/test_report.py` | `report` と UTM 付与のテスト（ネットワーク不要） |
 | `requirements.txt` | `requests`（全コマンド）/ `pillow`（Bluesky の画像カード） |
 | `av_hub_mu_plugin.php` | サイト側の PHP。`wp-content/mu-plugins/` に置く（本リポジトリの外） |
 
@@ -43,7 +43,7 @@ GitHub Actions ─(サイトの公開データ)─▶ 画像カード作成 ─�
 | `WP_URL` | 例 `https://adult-navi21.com`（末尾スラッシュなし） | `cats` 以外すべて |
 | `WP_USERNAME` / `WP_APP_PASSWORD` | 管理者ユーザーとアプリケーションパスワード（24文字） | `sync` `check` `intro` |
 | `BSKY_HANDLE` / `BSKY_APP_PASSWORD` | Bluesky（アプリパスワードを使う。通常のパスワードは使わない） | 投稿するとき |
-| `DISCORD_WEBHOOK_URL` | 失敗時の通知 | 任意 |
+| `DISCORD_WEBHOOK_URL` | 失敗時の通知 / 週次の計測レポート（`report`）の送信先 | 任意 |
 
 **Variables（すべて任意）**
 
@@ -80,6 +80,7 @@ Actions → **AVハブ（同期・Bluesky・紹介文）** → Run workflow。�
 |---|---|---|
 | 毎日 05:00 / 17:00 JST | `sync` | 人気上位・新着・カテゴリを取り込み、当日のランキングを保存。`INDEXNOW_KEY` があれば更新を通知 |
 | 毎日 06:30 JST | `bluesky` | 急上昇・値下がり・終了間近のセールの画像カードを投稿 |
+| 毎週月曜 08:00 JST | `report` | 直近7日のクリック計測（流入元別・設置場所別・ボット遮断数・人気作品）を集計し、`DISCORD_WEBHOOK_URL` があれば Discord へ送る。`out/report_by_day.csv` も Artifacts に保存 |
 | 手動 | `intro` | 紹介文CSVの取り込み（「6」を参照） |
 
 同じ種類の処理は同時に1本だけ動きます（ランキングの上書きや二重投稿を防ぐため）。失敗は Discord に通知されます（設定時）。
@@ -136,6 +137,7 @@ python av_hub.py cats                                   # カテゴリの確認
 python av_hub.py sync --dry-run                         # 取得とフィルターだけ
 python av_hub.py intro --file content/genre_list.csv --top 20 --dry-run
 python av_hub.py bluesky --dry-run                      # 画像と文章を out/ に作るだけ（日本語フォントが必要）
+python av_hub.py report --days 7 --dry-run             # クリック計測の集計（Discord へは送らない。サイト側 PHP v1.15.0 以上が必要）
 
 python -m unittest discover -s tests -v                 # テスト
 ```
@@ -150,6 +152,21 @@ DMM のレポートの「クリック数」は、**アフィリエイトリン�
   - DMM ≫ 管理画面 → 差分はボット等の可能性が高い（中クリックや広告ブロックで多少ずれるため、完全一致はしません）
 - 報酬がほぼ 0 円のままクリックだけが増えている場合も、ボットを疑ってください。
 
+### サーバー側のクリック計測（PHP v1.15.0 以降）
+
+購入リンクは自サイトの中継URL（`/wp-json/av/v1/go`）を通るため、サーバー側で次の2つを数えます（新テーブル `av_go`）。
+
+| 項目 | 意味 |
+|---|---|
+| 転送（passed） | 人のブラウザとして DMM へ 302 転送した回数。**DMM レポートのクリック数と比べる基準** |
+| 遮断（blocked） | ボット等として 403 で止めた回数（DMM には届いていない） |
+
+- **流入元（src）**: ページの JS が `utm_source`（無ければリファラ）から判定し、購入リンクのクリック時に `?src=` を付けます。`bsky` / `x` / `google` / `search` / `other` / `direct`、`utm_source` に指定した語（英数字・`_`・`-`、16字まで）。
+- Bluesky 投稿のサイトURLには `utm_source=bsky&utm_medium=social&utm_campaign=…` を自動で付けます（`weekly_{カテゴリ}` / `ending`）。**SNS 経由のクリックを、他の流入元と比べられます。**
+- 見る場所: WordPress 管理画面 → AVハブ →「サーバー側のクリック」 / 週次の `report`（Discord）。
+- DMM ≒ 転送 → ほぼ人のクリック。DMM ≫ 転送 → サイト外から直接 `al.dmm.co.jp` を踏まれている可能性（他サイトからのリンク等）。
+- 流入元は**セッションの最初のページ**で決めます。広告ブロックや「中クリック」では `src` が付かず `none` になります。
+
 ## 9. 困ったとき
 
 | 症状 | 確認すること |
@@ -162,6 +179,8 @@ DMM のレポートの「クリック数」は、**アフィリエイトリン�
 | Bluesky が投稿されない | 急上昇・値下がりのデータが足りない日は投稿しない仕様。`dry_run` のログで理由を確認 |
 | `人気順の取得が x/y 件でした` | DMM API の障害の可能性。欠けたランキングは保存せず終了する（翌回に回復を待つ） |
 | `av_hub.py` が見つからない | `av_hub.py` と `requirements.txt` がリポジトリの**直下**にあるか |
+| `report` が「計測データを取得できません」 | サイト側 PHP が v1.15.0 以上か（`check` で `ver` を確認）。管理者の `WP_USERNAME` / `WP_APP_PASSWORD` か |
+| 管理画面に「サーバー側のクリック」が出ない | PHP を差し替えたあとにサイトを1回開く（テーブルが作られる）。クリックが1件も無いと表は空 |
 
 ## 10. 注意
 
@@ -171,6 +190,11 @@ DMM のレポートの「クリック数」は、**アフィリエイトリン�
 - サイト側（PHP）の機能・設定値・変更履歴は、`av_hub_mu_plugin.php` の先頭コメントを参照してください。
 
 ## 変更履歴
+
+- **v2.1（計測の強化）**: 週次の `report` コマンドを追加。Bluesky 投稿のサイトURLに UTM を付与。
+  - 追加: `av_hub.py report`（`--days` `--dry-run`）、`with_utm`、ワークフローの毎週月曜 08:00 JST 実行と手動実行の `report`、`tests/test_report.py`。
+  - サイト側（`av_hub_mu_plugin.php` v1.15.0）: 中継URL `/go` の転送・遮断数を日・設置場所・流入元別に保存、管理画面の表、管理者専用 `GET /wp-json/av/v1/stats`、JS による流入元（`src`）の付与。
+  - 互換性: PHP を先に差し替えれば、古い `av_hub.py` のままでも動きます。`av_hub.py` だけ新しくした場合、`bluesky` は動きますが（UTM は付くだけ）、`report` は PHP v1.15.0 が必要です。
 
 - **v2.0（単一ファイル化）**: 9個の `.py` を `av_hub.py` に統合し、3本のワークフローを `av_hub.yml` に統合。
   - 削除: Buffer 投稿と画像アップロード（旧 `av_weekly_card.py --post`。旧 API 向けで、ワークフローからは使われていなかった）、週次カードの単体実行、`FOCUS` 環境変数、`rest_route` 経由のフォールバック、`RANK_MIN_RATIO`（0.8 固定）、旧 README の PHP v1.11.0 の説明（現在の PHP は先頭コメントが正）。

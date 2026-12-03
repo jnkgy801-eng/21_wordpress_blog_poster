@@ -8,6 +8,7 @@
                                                               ジャンル/女優/メーカーの紹介文を CSV からまとめて登録する
   python av_hub.py bluesky [--dry-run]                        サイトの公開データから画像カードを作り Bluesky に投稿する
   python av_hub.py indexnow                                   更新ページを IndexNow（Bing / Yandex）へ通知する
+  python av_hub.py report [--days N] [--dry-run]              サイトのクリック計測（流入元別・設置場所別・ボット遮断数）を集計して Discord に送る
 
 このスクリプトが DMM / FANZA に送るのは、情報取得用の API（api.dmm.com）への GET だけです。
 アフィリエイトリンク（al.dmm.co.jp）には一切アクセスしないため、DMM のレポートのクリック数には影響しません。
@@ -1326,6 +1327,21 @@ _URL_RE = re.compile(r"https?://\S+")
 _TAG_RE = re.compile(r"(?<!\S)#[^\s#。、，．,.!?！？]+")
 
 
+def with_utm(url: str, campaign: str, source: str = "bsky", medium: str = "social") -> str:
+    """投稿に載せるサイトURLへ UTM を付ける。サイト側（v1.15.0+）が流入元として記録し、report で比較できる。
+
+    URL が空のときはそのまま返す。すでに utm_source が付いている URL は変更しない。
+    """
+    if not url:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if any(k == "utm_source" for k, _ in query):
+        return url
+    query += [("utm_source", source), ("utm_medium", medium), ("utm_campaign", campaign)]
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+
 def build_facets(text: str) -> list[dict[str, Any]]:
     """URL とハッシュタグをリンクとして認識させる（位置は UTF-8 のバイト単位で指定する）。"""
     def span(m: re.Match[str]) -> dict[str, int]:
@@ -1468,7 +1484,7 @@ def post_target(opt: BskyOptions, slug: str, cats: tuple[Category, ...]) -> int:
     else:   # 値下がりだけ投稿できる日
         head = f"【{period}の{label}値下がりTOP{min(len(drops), MAX_ROWS)}】"
     lines = [head, *(["値下がりした作品もまとめました"] if has_drops and n_main else []), "順位の変化と価格の記録はこちら↓",
-             data.get("list_url", data.get("home", ""))]
+             with_utm(str(data.get("list_url") or data.get("home") or ""), f"weekly_{name}")]
     if tags := (cat.hashtags if cat and cat.hashtags else opt.hashtags):
         lines.append(tags)
     return publish(opt, name, fit_text("\n".join(lines)), cards)
@@ -1489,7 +1505,7 @@ def post_ending(opt: BskyOptions) -> int:
     ending_card(data, rows, opt.words, opt.accent).save(p)
     n, first = min(len(rows), MAX_ROWS), rows[0].get("sale_end_text") or ""
     lines = [f"【もうすぐ終了】セール終了が近い作品 TOP{n}", *([f"いちばん早い終了は {first}"] if first else []),
-             "セールが終わると価格が戻ります↓", str(data.get("list_url") or data.get("home") or "")]
+             "セールが終わると価格が戻ります↓", with_utm(str(data.get("list_url") or data.get("home") or ""), "ending")]
     if opt.ending_hashtags:
         lines.append(opt.ending_hashtags)
     return publish(opt, ENDING, fit_text("\n".join(lines)), [(p, alt_text("もうすぐ終了のセール", rows, opt.words))])
@@ -1524,6 +1540,107 @@ def cmd_bluesky(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+# ============================================================== 計測レポート ====
+
+DISCORD_MAX = 1900   # Discord の本文上限は2000字。余裕を見る
+
+
+def _num(value: Any) -> int:
+    """PHP（MySQL）は数値も文字列で返すため、安全に整数へ直す。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pct(part: int, whole: int) -> str:
+    return f"{part * 100 / whole:.0f}%" if whole > 0 else "-"
+
+
+def format_report(stats: dict[str, Any], days: int) -> str:
+    """/stats の応答から、Discord に送る短い要約を作る。"""
+    go_day = stats.get("go_day") or []
+    passed = sum(_num(r.get("passed")) for r in go_day)
+    blocked = sum(_num(r.get("blocked")) for r in go_day)
+    js_clicks = sum(_num(r.get("clicks")) for r in stats.get("js_day") or [])
+    js_views = sum(_num(r.get("views")) for r in stats.get("js_day") or [])
+
+    lines = [
+        f"📊 AVハブ 計測レポート（直近{days}日）",
+        f"・中継の転送（DMMへ）: {passed:,} 件 ／ ボット等の遮断: {blocked:,} 件（遮断率 {_pct(blocked, passed + blocked)}）",
+        f"・JS計測: 閲覧 {js_views:,} ／ 購入クリック {js_clicks:,}（クリック率 {_pct(js_clicks, js_views)}）",
+        "　→ DMMレポートのクリック数が「転送」より大きく多い場合は、サイト外からの直接アクセス等を疑う",
+    ]
+    for title, key in (("流入元別（転送）", "go_src"), ("設置場所別（転送）", "go_pos")):
+        rows = [r for r in stats.get(key) or [] if _num(r.get("passed")) or _num(r.get("blocked"))]
+        if rows:
+            body = " / ".join(f"{r.get('k') or '-'} {_num(r.get('passed')):,}" for r in rows[:6])
+            lines.append(f"・{title}: {body}")
+    top = stats.get("top_items") or []
+    if top:
+        lines.append("・クリックの多い作品:")
+        lines += [
+            f"　{i}. {str(r.get('cid', ''))}（クリック {_num(r.get('clicks'))} / 閲覧 {_num(r.get('views'))}）"
+            for i, r in enumerate(top[:5], start=1)
+        ]
+    return "\n".join(lines)
+
+
+def write_report_csv(stats: dict[str, Any], out: Path) -> Path:
+    """日別の転送・遮断・JS計測を CSV にする（スプレッドシートに貼って推移を見る用）。"""
+    by_day: dict[str, dict[str, int]] = {}
+    for r in stats.get("go_day") or []:
+        d = by_day.setdefault(str(r.get("k")), {})
+        d["passed"], d["blocked"] = _num(r.get("passed")), _num(r.get("blocked"))
+    for r in stats.get("js_day") or []:
+        d = by_day.setdefault(str(r.get("k")), {})
+        d["views"], d["clicks"] = _num(r.get("views")), _num(r.get("clicks"))
+    path = out / "report_by_day.csv"
+    with path.open("w", newline="", encoding="utf-8-sig") as f:   # BOM付き（Excel で文字化けしない）
+        w = csv.writer(f)
+        w.writerow(["day", "passed", "blocked", "views", "clicks"])
+        for day in sorted(by_day):
+            d = by_day[day]
+            w.writerow([day, d.get("passed", 0), d.get("blocked", 0), d.get("views", 0), d.get("clicks", 0)])
+    return path
+
+
+def notify_discord(text: str) -> bool:
+    """DISCORD_WEBHOOK_URL があれば送る。失敗しても集計自体は成功扱い（戻り値は送れたか）。"""
+    hook = env("DISCORD_WEBHOOK_URL")
+    if not hook:
+        return False
+    try:
+        r = HTTP.post(hook, json={"content": text[:DISCORD_MAX]}, timeout=30)
+    except requests.RequestException as e:
+        warn(f"⚠️ Discord への送信に失敗しました: {redact(str(e))}")
+        return False
+    if r.status_code >= 300:
+        warn(f"⚠️ Discord への送信に失敗しました（HTTP {r.status_code}）")
+        return False
+    return True
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    days = max(1, min(90, args.days))
+    stats = WpClient().get(f"stats?days={days}")
+    if stats is None:
+        die("計測データを取得できません。プラグインが v1.15.0 以上か、WP_USERNAME / WP_APP_PASSWORD が管理者のものか確認してください（check コマンドで診断できます）。")
+    text = format_report(stats, days)
+    out = Path(env("OUT_DIR", "out"))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "report.txt").write_text(text, encoding="utf-8")
+    print(text)
+    print(f"💾 {write_report_csv(stats, out)}")
+    if args.dry_run:
+        print("ℹ️ --dry-run のため Discord へは送っていません。")
+    elif notify_discord(text):
+        print("✅ Discord に送りました。")
+    else:
+        print("ℹ️ DISCORD_WEBHOOK_URL が未設定のため、Discord へは送っていません。")
+    return 0
+
+
 # ======================================================================== CLI ====
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1555,6 +1672,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_bluesky)
 
     sub.add_parser("indexnow", help="更新ページを IndexNow に通知する").set_defaults(func=cmd_indexnow)
+
+    p = sub.add_parser("report", help="クリック計測（流入元別・設置場所別・ボット遮断数）を集計して Discord に送る")
+    p.add_argument("--days", type=int, default=7, help="集計する日数（1〜90、既定 7）")
+    p.add_argument("--dry-run", action="store_true", help="集計して表示・保存するだけで、Discord へは送らない")
+    p.set_defaults(func=cmd_report)
     return ap
 
 
