@@ -14,12 +14,12 @@ GitHub Actions ─(サイトの公開データ)─▶ 画像カード作成 ─�
 
 | ファイル | 役割 |
 |---|---|
-| `av_hub.py` | **本体（全機能）。** `sync` / `check` / `cats` / `intro` / `bluesky` / `indexnow` / `report` の7コマンド |
+| `av_hub.py` | **本体（全機能）。** `sync` / `check` / `cats` / `intro` / `bluesky` / `indexnow` / `report` / `gsc` の8コマンド |
 | `.github/workflows/av_hub.yml` | 全コマンドを実行する1本のワークフロー（定期実行＋手動実行） |
 | `content/categories.json` | 特化カテゴリ（ヘッダーのタブ）の定義 |
 | `content/genre_list.csv` / `actress_list.csv` | ジャンル紹介文 / 女優紹介文の記入用テンプレート |
-| `tests/test_report.py` | `report` と UTM 付与のテスト（ネットワーク不要） |
-| `requirements.txt` | `requests`（全コマンド）/ `pillow`（Bluesky の画像カード） |
+| `tests/test_report.py` / `tests/test_gsc.py` | `report`・UTM 付与・`gsc` のテスト（ネットワーク不要） |
+| `requirements.txt` | `requests`（全コマンド）/ `pillow`（Bluesky の画像カード）/ `google-auth`（`gsc`） |
 | `av_hub_mu_plugin.php` | サイト側の PHP。`wp-content/mu-plugins/` に置く（本リポジトリの外） |
 
 `av_hub.py` と `requirements.txt` は**リポジトリの直下**に置いてください。
@@ -44,6 +44,7 @@ GitHub Actions ─(サイトの公開データ)─▶ 画像カード作成 ─�
 | `WP_USERNAME` / `WP_APP_PASSWORD` | 管理者ユーザーとアプリケーションパスワード（24文字） | `sync` `check` `intro` |
 | `BSKY_HANDLE` / `BSKY_APP_PASSWORD` | Bluesky（アプリパスワードを使う。通常のパスワードは使わない） | 投稿するとき |
 | `DISCORD_WEBHOOK_URL` | 失敗時の通知 / 週次の計測レポート（`report`）の送信先 | 任意 |
+| `GSC_SERVICE_ACCOUNT_JSON` | Search Console を読むサービスアカウントの鍵（JSONの中身そのまま）。「10」を参照 | `gsc` |
 
 **Variables（すべて任意）**
 
@@ -60,6 +61,8 @@ GitHub Actions ─(サイトの公開データ)─▶ 画像カード作成 ─�
 | `WEEKLY_HASHTAGS` / `ENDING_HASHTAGS` | カテゴリに指定が無いときのタグ / 終了間近の投稿のタグ | `#FANZA #AV` / `#FANZA #セール` |
 | `WEEKLY_MASK_WORDS` | 画像内で伏せたい語（カンマ区切り） | なし |
 | `INDEXNOW_KEY` | 設定すると、同期後に IndexNow で更新を通知する | なし |
+| `GSC_SITE` | Search Console のプロパティ。URLプレフィックスなら `https://adult-navi21.com/`、ドメインプロパティなら `sc-domain:adult-navi21.com` | `WP_URL` + `/` |
+| `GSC_MIN_IMP` / `GSC_POS_MIN` / `GSC_POS_MAX` | 紹介文を書く優先リストの条件（表示回数の下限 / 順位の範囲） | 3 / 4 / 40 |
 
 ### 2-3. 動作確認は、この順番で
 Actions → **AVハブ（同期・Bluesky・紹介文）** → Run workflow。手動実行の `dry_run` は既定で **true**（送信・投稿しない）です。
@@ -81,6 +84,7 @@ Actions → **AVハブ（同期・Bluesky・紹介文）** → Run workflow。�
 | 毎日 05:00 / 17:00 JST | `sync` | 人気上位・新着・カテゴリを取り込み、当日のランキングを保存。`INDEXNOW_KEY` があれば更新を通知 |
 | 毎日 06:30 JST | `bluesky` | 急上昇・値下がり・終了間近のセールの画像カードを投稿 |
 | 毎週月曜 08:00 JST | `report` | 直近7日のクリック計測（流入元別・設置場所別・ボット遮断数・人気作品）を集計し、`DISCORD_WEBHOOK_URL` があれば Discord へ送る。`out/report_by_day.csv` も Artifacts に保存 |
+| 毎週月曜 08:30 JST | `gsc` | Search Console から、ジャンル/女優/メーカーページの表示回数・順位・検索語を取得し、紹介文を書く優先リストを Discord と WordPress（管理画面）に送る。`out/gsc_priority.csv` も保存 |
 | 手動 | `intro` | 紹介文CSVの取り込み（「6」を参照） |
 
 同じ種類の処理は同時に1本だけ動きます（ランキングの上書きや二重投稿を防ぐため）。失敗は Discord に通知されます（設定時）。
@@ -138,6 +142,8 @@ python av_hub.py sync --dry-run                         # 取得とフィルタ�
 python av_hub.py intro --file content/genre_list.csv --top 20 --dry-run
 python av_hub.py bluesky --dry-run                      # 画像と文章を out/ に作るだけ（日本語フォントが必要）
 python av_hub.py report --days 7 --dry-run             # クリック計測の集計（Discord へは送らない。サイト側 PHP v1.15.0 以上が必要）
+export GSC_SERVICE_ACCOUNT_JSON='{...}'                # 鍵のJSON
+python av_hub.py gsc --days 28 --dry-run               # Search Console の集計（送信しない）
 
 python -m unittest discover -s tests -v                 # テスト
 ```
@@ -168,7 +174,37 @@ DMM のレポートの「クリック数」は、**アフィリエイトリン�
 - DMM ≒ 転送 → ほぼ人のクリック。DMM ≫ 転送 → サイト外から直接 `al.dmm.co.jp` を踏まれている可能性（他サイトからのリンク等）。
 - 流入元は**セッションの最初のページ**で決めます。広告ブロックや「中クリック」では `src` が付かず `none` になります。
 
-## 9. 困ったとき
+## 9. 紹介文を書く場所と進め方
+
+検索で表示されているのは、女優・メーカー・ジャンルのページです。ここに**独自の紹介文**を置くのが、いま最も効果の見込める作業です。
+
+**書く場所**: WordPress 管理画面 → **AVハブ** → タブ「**女優紹介文**」「**メーカー紹介文**」「**ジャンル紹介文**」。名前ごとに入力欄があり、「保存」で公開ページに反映されます（ページ上の「この女優について」などの枠）。
+
+**進め方**
+1. 先に `gsc` を実行（または月曜の自動実行を待つ）。各タブに「検索データ」が出ます。
+2. タブ上の「並び順」を「**検索表示順**」にする。表示回数の多く、まだ未記入のページから並びます。名前の横に「表示○回・平均○位・検索語」が出ます。
+3. 入力欄の下の「**データから下書きを入れる**」を押す。掲載期間・主なメーカー・出演の多い女優・主なジャンルが、事実のデータだけで入ります（感想や内容の描写は入りません）。
+4. 実際に作品を見て、**感想・向いている人・合わない人を1〜2行**足して「保存」。この部分が、他サイトとの違いになります。
+
+**書式**（使わなくても読めます）: 1行目は導入文。`【見出し】値` の行は項目表になります。`■見出し` で小見出しになります。
+
+**注意**
+- 公式で確認できないこと、私生活の推測、根拠のない噂は書かない。
+- 学校・年齢・近親・同意のない行為を連想させる名前のページには、自動の下書きは出ません。内容を確認して、ご自身の言葉で書いてください（このリストは PHP の `AV_HUB_SENSITIVE_RE` で調整できます）。
+- 一括で書きたいときは、「6. 紹介文CSV」の `intro` コマンドも使えます。
+
+## 10. Search Console の連携（`gsc`）
+
+1. Google Cloud で新しいプロジェクトを作り、**Google Search Console API** を有効にする。
+2. 「IAM と管理 → サービスアカウント」で作成し、「鍵 → 鍵を追加 → JSON」で鍵をダウンロードする。
+3. サービスアカウントの**メールアドレス**（`…@….iam.gserviceaccount.com`）を、Search Console の「設定 → **ユーザーと権限**」に、**制限付き**で追加する。
+4. GitHub の Secrets に `GSC_SERVICE_ACCOUNT_JSON` を作り、ダウンロードした JSON の**中身をそのまま**貼る。
+5. 必要なら Variables の `GSC_SITE` を設定（既定は `WP_URL` + `/`。ドメインプロパティなら `sc-domain:adult-navi21.com`）。
+6. Actions → `gsc`（`dry_run=true`）で確認 → 問題なければ `dry_run=false`。
+
+Search Console のデータは2〜3日遅れるため、終了日はその分さかのぼります。鍵は秘密情報です。リポジトリには置かず、Secrets にだけ入れてください。毎週の自動実行は、Secrets を入れるまでは失敗します（その間は `av_hub.yml` の `30 23 * * 0` の行を消してください）。
+
+## 11. 困ったとき
 
 | 症状 | 確認すること |
 |---|---|
@@ -179,6 +215,8 @@ DMM のレポートの「クリック数」は、**アフィリエイトリン�
 | 「急上昇」が空 | ランキングの履歴が1日分しかない。2日目から出る |
 | Bluesky が投稿されない | 急上昇・値下がりのデータが足りない日は投稿しない仕様。`dry_run` のログで理由を確認 |
 | `人気順の取得が x/y 件でした` | DMM API の障害の可能性。欠けたランキングは保存せず終了する（翌回に回復を待つ） |
+| `gsc` が「権限がありません」 | サービスアカウントのメールアドレスを、Search Console の「ユーザーと権限」に追加したか。`GSC_SITE` がプロパティの種類（URLプレフィックス / ドメイン）と合っているか |
+| 管理画面に「検索データはまだありません」 | `gsc` を `dry_run=false` で実行したか。サイト側 PHP が v1.16.0 以上か |
 | `av_hub.py` が見つからない | `av_hub.py` と `requirements.txt` がリポジトリの**直下**にあるか |
 | `report` が「計測データを取得できません」 | サイト側 PHP が v1.15.0 以上か（`check` で `ver` を確認）。管理者の `WP_USERNAME` / `WP_APP_PASSWORD` か |
 | 管理画面に「サーバー側のクリック」が出ない | PHP を差し替えたあとにサイトを1回開く（テーブルが作られる）。クリックが1件も無いと表は空 |
@@ -191,6 +229,11 @@ DMM のレポートの「クリック数」は、**アフィリエイトリン�
 - サイト側（PHP）の機能・設定値・変更履歴は、`av_hub_mu_plugin.php` の先頭コメントを参照してください。
 
 ## 変更履歴
+
+- **v2.2（内部リンクと紹介文の支援）**: `gsc` コマンドを追加。サイト側（PHP v1.16.0）に内部リンクと、紹介文を書きやすくする管理画面の機能を追加。
+  - 追加: `av_hub.py gsc`（Search Console → 優先リスト → Discord / WordPress）、`google-auth`、ワークフローの毎週月曜 08:30 JST 実行、`tests/test_gsc.py`。
+  - サイト側: トップの「人気メーカー」行、ジャンル/女優/メーカーページ下部の「関連するページ」（検索に出る規模のものだけ・汎用ジャンルは除く）、紹介文タブの「データから下書きを入れる」「検索表示順」、`POST /wp-json/av/v1/gsc`。
+  - 互換性: PHP を先に差し替えてください。古い PHP に対して `gsc` を送ると WordPress への送信だけ失敗しますが、Discord と CSV は出ます。
 
 - **v2.1（計測の強化）**: 週次の `report` コマンドを追加。Bluesky 投稿のサイトURLに UTM を付与。
   - 追加: `av_hub.py report`（`--days` `--dry-run`）、`with_utm`、ワークフローの毎週月曜 08:00 JST 実行と手動実行の `report`、`tests/test_report.py`。

@@ -9,6 +9,7 @@
   python av_hub.py bluesky [--dry-run]                        サイトの公開データから画像カードを作り Bluesky に投稿する
   python av_hub.py indexnow                                   更新ページを IndexNow（Bing / Yandex）へ通知する
   python av_hub.py report [--days N] [--dry-run]              サイトのクリック計測（流入元別・設置場所別・ボット遮断数）を集計して Discord に送る
+  python av_hub.py gsc [--days N] [--dry-run]                 Search Console の表示データを取得し、紹介文を書く優先リストを作って WordPress / Discord に送る
 
 このスクリプトが DMM / FANZA に送るのは、情報取得用の API（api.dmm.com）への GET だけです。
 アフィリエイトリンク（al.dmm.co.jp）には一切アクセスしないため、DMM のレポートのクリック数には影響しません。
@@ -1651,6 +1652,151 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+# ============================================================ Search Console ====
+
+GSC_SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
+GSC_QUERY_URL = "https://www.googleapis.com/webmasters/v3/sites/{site}/searchAnalytics/query"
+GSC_DELAY_DAYS = 3        # Search Console のデータは2〜3日遅れる
+GSC_ROW_LIMIT = 5000      # 1回の取得上限（API は最大25000）
+GSC_MAX_ROWS = 50_000     # 取りすぎ防止
+TERM_TYPES = ("genre", "actress", "maker")
+
+
+def parse_term_url(url: str, base: str = "av") -> tuple[str, str] | None:
+    """ジャンル/女優/メーカーのページURLから (種類, 名前) を取り出す。それ以外のURLは None。"""
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    m = re.fullmatch(rf"/{re.escape(base)}/({'|'.join(TERM_TYPES)})/([^/]+)/?", path)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def aggregate_terms(page_rows: list[dict[str, Any]], query_rows: list[dict[str, Any]], base: str = "av") -> list[dict[str, Any]]:
+    """ページ別・検索語別の行を、用語（種類+名前）ごとにまとめる。表示回数の多い順。
+
+    同じ用語に複数のURL（?avr=1 付きなど）が当たる場合は合算し、順位は表示回数で重みを付けて平均する。
+    """
+    acc: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in page_rows:
+        term = parse_term_url(str((r.get("keys") or [""])[0]), base)
+        if not term:
+            continue
+        imp, pos = _num(r.get("impressions")), float(r.get("position") or 0)
+        a = acc.setdefault(term, {"type": term[0], "name": term[1], "imp": 0, "clk": 0, "_pos": 0.0, "q": []})
+        a["imp"] += imp
+        a["clk"] += _num(r.get("clicks"))
+        a["_pos"] += pos * imp
+    for r in query_rows:
+        keys = r.get("keys") or []
+        term = parse_term_url(str(keys[0]), base) if len(keys) >= 2 else None
+        if term and term in acc:
+            acc[term]["q"].append({"q": str(keys[1]), "imp": _num(r.get("impressions")), "pos": round(float(r.get("position") or 0), 1)})
+    out = []
+    for a in acc.values():
+        pos = a.pop("_pos")
+        a["pos"] = round(pos / a["imp"], 1) if a["imp"] else 0.0
+        a["q"] = sorted(a["q"], key=lambda q: -q["imp"])[:5]
+        out.append(a)
+    return sorted(out, key=lambda t: (-t["imp"], t["name"]))
+
+
+def pick_priority(terms: list[dict[str, Any]], min_imp: int = 3, pos_min: float = 4.0, pos_max: float = 40.0) -> list[dict[str, Any]]:
+    """紹介文を書く優先リスト。表示が多く、順位が伸ばせる範囲（既定 4〜40位）にあるもの。"""
+    return [t for t in terms if t["imp"] >= min_imp and pos_min <= t["pos"] <= pos_max]
+
+
+def gsc_query(session: Any, site: str, body: dict[str, Any]) -> list[dict[str, Any]]:
+    """searchAnalytics.query を、取りこぼしがないようページを送りながら呼ぶ。"""
+    url = GSC_QUERY_URL.format(site=urllib.parse.quote(site, safe=""))
+    rows: list[dict[str, Any]] = []
+    while len(rows) < GSC_MAX_ROWS:
+        r = session.post(url, json={**body, "rowLimit": GSC_ROW_LIMIT, "startRow": len(rows)}, timeout=60)
+        if r.status_code == 403:
+            raise ApiError("Search Console の権限がありません。サービスアカウントのメールアドレスを、Search Console の「設定 → ユーザーと権限」に追加してください。")
+        if r.status_code >= 300:
+            raise ApiError(f"Search Console API が失敗しました（HTTP {r.status_code}: {redact(r.text[:200])}）")
+        batch = r.json().get("rows") or []
+        rows += batch
+        if len(batch) < GSC_ROW_LIMIT:
+            break
+    return rows
+
+
+def make_gsc_session() -> Any:
+    raw = require_env("GSC_SERVICE_ACCOUNT_JSON")["GSC_SERVICE_ACCOUNT_JSON"]
+    try:
+        info = json.loads(raw)
+    except ValueError:
+        die("GSC_SERVICE_ACCOUNT_JSON には、サービスアカウントの鍵（JSON）の中身をそのまま貼ってください。")
+    try:
+        from google.auth.transport.requests import AuthorizedSession
+        from google.oauth2 import service_account
+    except ImportError:
+        die("google-auth が必要です: pip install google-auth")
+    return AuthorizedSession(service_account.Credentials.from_service_account_info(info, scopes=[GSC_SCOPE]))
+
+
+def format_gsc_report(terms: list[dict[str, Any]], priority: list[dict[str, Any]], days: int, start: str, end: str) -> str:
+    kind = {"genre": "ジャンル", "actress": "女優", "maker": "メーカー"}
+    lines = [
+        f"🔎 Search Console（直近{days}日: {start}〜{end}）",
+        f"・ジャンル/女優/メーカーのページ: {len(terms)} ページが表示 ／ 表示 {sum(t['imp'] for t in terms):,} 回 ／ クリック {sum(t['clk'] for t in terms):,}",
+    ]
+    if not priority:
+        lines.append("・紹介文を書く優先リスト: 条件に合うページはまだありません（表示が増えたら出ます）")
+        return "\n".join(lines)
+    lines.append("・紹介文を書く優先リスト（表示が多く、順位が伸ばせる範囲）:")
+    for i, t in enumerate(priority[:10], start=1):
+        qs = " / ".join(q["q"] for q in t["q"][:3])
+        lines.append(f"　{i}. {kind[t['type']]} {t['name']}: 表示 {t['imp']} ／ 順位 {t['pos']}" + (f" ／ 検索語: {qs}" if qs else ""))
+    lines.append("　→ WordPress 管理画面 → AVハブ → 各紹介文タブの「検索表示順」で、同じ順に書けます")
+    return "\n".join(lines)
+
+
+def write_gsc_csv(terms: list[dict[str, Any]], priority: list[dict[str, Any]], out: Path) -> Path:
+    prio = {(t["type"], t["name"]) for t in priority}
+    path = out / "gsc_priority.csv"
+    with path.open("w", newline="", encoding="utf-8-sig") as f:   # BOM付き（Excel で文字化けしない）
+        w = csv.writer(f)
+        w.writerow(["priority", "type", "name", "impressions", "clicks", "avg_position", "top_queries"])
+        for t in terms:
+            w.writerow(["Y" if (t["type"], t["name"]) in prio else "", t["type"], t["name"], t["imp"], t["clk"], t["pos"],
+                        " / ".join(q["q"] for q in t["q"])])
+    return path
+
+
+def cmd_gsc(args: argparse.Namespace) -> int:
+    days = max(1, min(90, args.days))
+    wp_url = require_env("WP_URL")["WP_URL"].rstrip("/")
+    site = env("GSC_SITE", f"{wp_url}/")   # URL プレフィックスのプロパティ。ドメインプロパティなら sc-domain:example.com
+    end = dt.datetime.now(JST).date() - dt.timedelta(days=GSC_DELAY_DAYS)
+    start = end - dt.timedelta(days=days - 1)
+    body = {"startDate": start.isoformat(), "endDate": end.isoformat(), "type": "web"}
+    session = make_gsc_session()
+    try:
+        page_rows = gsc_query(session, site, {**body, "dimensions": ["page"]})
+        query_rows = gsc_query(session, site, {**body, "dimensions": ["page", "query"]})
+    except ApiError as e:
+        die(str(e))
+    terms = aggregate_terms(page_rows, query_rows, env("AV_BASE", "av"))
+    priority = pick_priority(terms, env_int("GSC_MIN_IMP", 3), float(env("GSC_POS_MIN", "4")), float(env("GSC_POS_MAX", "40")))
+    text = format_gsc_report(terms, priority, days, start.isoformat(), end.isoformat())
+    out = Path(env("OUT_DIR", "out"))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "gsc_report.txt").write_text(text, encoding="utf-8")
+    print(text)
+    print(f"💾 {write_gsc_csv(terms, priority, out)}")
+    if args.dry_run:
+        print("ℹ️ --dry-run のため WordPress / Discord へは送っていません。")
+        return 0
+    try:   # 管理画面の紹介文タブに表示回数・順位・検索語を出すため、サイトへ送る（上位1000ページまで）
+        res = WpClient().post("gsc", {"days": days, "pages": terms[:1000]})
+        print(f"✅ WordPress に送りました（{res.get('saved')}件）。")
+    except ApiError as e:
+        warn(f"⚠️ WordPress への送信に失敗しました: {e}（プラグインが v1.16.0 以上か確認してください）")
+    if notify_discord(text):
+        print("✅ Discord に送りました。")
+    return 0
+
+
 # ======================================================================== CLI ====
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1687,6 +1833,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--days", type=int, default=7, help="集計する日数（1〜90、既定 7）")
     p.add_argument("--dry-run", action="store_true", help="集計して表示・保存するだけで、Discord へは送らない")
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("gsc", help="Search Console の表示データから、紹介文を書く優先リストを作る")
+    p.add_argument("--days", type=int, default=28, help="集計する日数（1〜90、既定 28）")
+    p.add_argument("--dry-run", action="store_true", help="取得・集計して表示・保存するだけで、WordPress / Discord へは送らない")
+    p.set_defaults(func=cmd_gsc)
     return ap
 
 
