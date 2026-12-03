@@ -5,15 +5,16 @@ on:
     - cron: '0 20 * * *'    # 毎日 05:00 JST 同期（ランキングの日次スナップショット）
     - cron: '0 8 * * *'     # 毎日 17:00 JST 同期（新着の追加取り込み）
     - cron: '30 21 * * *'   # 毎日 06:30 JST Bluesky 投稿（05:00 の同期が終わったあと）
+    - cron: '0 23 * * 0'    # 毎週月曜 08:00 JST 計測レポート（直近7日。DISCORD_WEBHOOK_URL があれば Discord へ）
   workflow_dispatch:
     inputs:
       command:
-        description: 'sync=同期 / check=WordPress接続の診断 / cats=カテゴリ設定の確認 / bluesky=Bluesky投稿 / intro=紹介文CSVの取り込み'
+        description: 'sync=同期 / check=WordPress接続の診断 / cats=カテゴリ設定の確認 / bluesky=Bluesky投稿 / intro=紹介文CSVの取り込み / report=クリック計測レポート'
         type: choice
         default: sync
-        options: [sync, check, cats, bluesky, intro]
+        options: [sync, check, cats, bluesky, intro, report]
       dry_run:
-        description: 'true=WordPressへ送らず・投稿せず、確認だけ（sync / bluesky / intro。check と cats には無関係）。本番は false'
+        description: 'true=WordPressへ送らず・投稿せず、確認だけ（sync / bluesky / intro / report。check と cats には無関係）。本番は false'
         type: boolean
         default: true
       mode:
@@ -30,6 +31,10 @@ on:
         description: '[bluesky] 投稿する対象（カンマ区切り。空=Variables の BSKY_CATS、それも空なら全カテゴリ+終了間近のセール。all=サイト全体 / ending=終了間近 / rotate=毎日1つ）'
         type: string
         default: ''
+      report_days:
+        description: '[report] 集計する日数（1〜90）'
+        type: string
+        default: '7'
       file:
         description: '[intro] CSVのパス（リポジトリ内）'
         type: string
@@ -53,7 +58,7 @@ permissions:
 
 # 同じ処理が重なると、同じ日のランキングを上書きし合ったり二重投稿になるため、種類ごとに1本ずつ実行する
 concurrency:
-  group: av-hub-${{ github.event.inputs.command || (github.event.schedule == '30 21 * * *' && 'bluesky' || 'sync') }}
+  group: av-hub-${{ github.event.inputs.command || (github.event.schedule == '30 21 * * *' && 'bluesky' || (github.event.schedule == '0 23 * * 0' && 'report' || 'sync')) }}
   cancel-in-progress: false
 
 jobs:
@@ -80,7 +85,11 @@ jobs:
           INPUT_COMMAND: ${{ github.event.inputs.command }}
         run: |
           if [ "$EVENT" = "schedule" ]; then
-            if [ "$SCHEDULE" = "30 21 * * *" ]; then cmd=bluesky; else cmd=sync; fi
+            case "$SCHEDULE" in
+              "30 21 * * *") cmd=bluesky ;;
+              "0 23 * * 0")  cmd=report ;;
+              *)             cmd=sync ;;
+            esac
           else
             cmd="$INPUT_COMMAND"
           fi
@@ -103,6 +112,7 @@ jobs:
           IN_TYPE: ${{ github.event.inputs.type }}
           IN_TOP: ${{ github.event.inputs.top }}
           IN_OVERWRITE: ${{ github.event.inputs.overwrite }}
+          IN_REPORT_DAYS: ${{ github.event.inputs.report_days }}
           # --- 必須 Secrets ---
           DMM_API_ID: ${{ secrets.DMM_API_ID }}
           DMM_AFFILIATE_ID: ${{ secrets.DMM_AFFILIATE_ID }}
@@ -111,6 +121,7 @@ jobs:
           WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
           BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
           BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           # --- 任意 Variables（未設定なら av_hub.py の既定値）---
           EXTRA_EXCLUDE: ${{ vars.EXTRA_EXCLUDE }}
           FOCUS_KEYWORDS: ${{ vars.FOCUS_KEYWORDS }}
@@ -138,8 +149,11 @@ jobs:
             if [ -n "$IN_TOP" ]; then args+=(--top "$IN_TOP"); fi
             if [ "$IN_OVERWRITE" = "true" ]; then args+=(--overwrite); fi
           fi
+          if [ "$COMMAND" = "report" ] && [ -n "$IN_REPORT_DAYS" ]; then
+            args+=(--days "$IN_REPORT_DAYS")
+          fi
           case "$COMMAND" in
-            sync|bluesky|intro)
+            sync|bluesky|intro|report)
               if [ "$IN_DRY_RUN" = "true" ]; then args+=(--dry-run); fi ;;
           esac
           python av_hub.py "${args[@]}"
@@ -158,6 +172,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bluesky-card
+          path: out/
+          if-no-files-found: ignore
+
+      - name: レポートを保存（Artifacts からダウンロード可）
+        if: always() && steps.plan.outputs.command == 'report'
+        uses: actions/upload-artifact@v4
+        with:
+          name: report
           path: out/
           if-no-files-found: ignore
 
