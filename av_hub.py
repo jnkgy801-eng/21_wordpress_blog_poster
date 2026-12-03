@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import csv
 import datetime as dt
 import io
@@ -1660,6 +1662,11 @@ GSC_DELAY_DAYS = 3        # Search Console のデータは2〜3日遅れる
 GSC_ROW_LIMIT = 5000      # 1回の取得上限（API は最大25000）
 GSC_MAX_ROWS = 50_000     # 取りすぎ防止
 TERM_TYPES = ("genre", "actress", "maker")
+# 学校・年齢・近親・同意のない行為を連想させる名前は、紹介文を書く優先リストに入れない（PHP の AV_HUB_SENSITIVE_RE と同じ語）
+SENSITIVE_NAME_RE = re.compile(
+    r"学校|学園|生徒|制服|女子校|女子生|通学|教え子|JK|JC|JS|未成年|少女|ロリ|幼|近親|相姦|母子|父娘|義[母父姉妹兄弟娘息]|レイプ|強姦|輪姦|痴漢|拷問|凌辱|監禁|睡眠|眠剤",
+    re.IGNORECASE,
+)
 
 
 def parse_term_url(url: str, base: str = "av") -> tuple[str, str] | None:
@@ -1700,7 +1707,8 @@ def aggregate_terms(page_rows: list[dict[str, Any]], query_rows: list[dict[str, 
 
 def pick_priority(terms: list[dict[str, Any]], min_imp: int = 3, pos_min: float = 4.0, pos_max: float = 40.0) -> list[dict[str, Any]]:
     """紹介文を書く優先リスト。表示が多く、順位が伸ばせる範囲（既定 4〜40位）にあるもの。"""
-    return [t for t in terms if t["imp"] >= min_imp and pos_min <= t["pos"] <= pos_max]
+    return [t for t in terms
+            if t["imp"] >= min_imp and pos_min <= t["pos"] <= pos_max and not SENSITIVE_NAME_RE.search(t["name"])]
 
 
 def gsc_query(session: Any, site: str, body: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1720,12 +1728,48 @@ def gsc_query(session: Any, site: str, body: dict[str, Any]) -> list[dict[str, A
     return rows
 
 
+def parse_service_account(raw: str) -> dict[str, Any]:
+    """サービスアカウントの鍵（JSON）を読む。
+
+    前後の空白、全体を囲む引用符、base64 化した値にも対応する。読めないときは ValueError で、
+    鍵の中身は出さずに（文字数と先頭・末尾の1文字だけで）原因の手がかりを返す。
+    """
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    candidates = [text]
+    try:
+        candidates.append(base64.b64decode(text, validate=True).decode("utf-8"))
+    except (binascii.Error, ValueError):   # UnicodeDecodeError は ValueError の仲間
+        pass
+    info: Any = None
+    for c in candidates:
+        try:
+            info = json.loads(c)
+        except ValueError:
+            continue
+        if isinstance(info, dict):
+            break
+    else:
+        raise ValueError(
+            "鍵（JSON）として読めません。ダウンロードした .json ファイルをメモ帳で開き、全部（{ から } まで）をコピーして貼り直してください。"
+            f"（いまの値: {len(text)}文字、先頭 {text[:1]!r}、末尾 {text[-1:]!r}。ファイル名や一部だけを貼っていないか確認）"
+        )
+    missing = [k for k in ("client_email", "private_key") if not info.get(k)]
+    if missing:
+        raise ValueError(
+            f"JSON は読めましたが、サービスアカウントの鍵ではありません（{', '.join(missing)} がありません）。"
+            "Google Cloud の「サービスアカウント → キー → 鍵を追加 → JSON」で作った鍵を貼ってください。"
+        )
+    return info
+
+
 def make_gsc_session() -> Any:
     raw = require_env("GSC_SERVICE_ACCOUNT_JSON")["GSC_SERVICE_ACCOUNT_JSON"]
     try:
-        info = json.loads(raw)
-    except ValueError:
-        die("GSC_SERVICE_ACCOUNT_JSON には、サービスアカウントの鍵（JSON）の中身をそのまま貼ってください。")
+        info = parse_service_account(raw)
+    except ValueError as e:
+        die(f"GSC_SERVICE_ACCOUNT_JSON: {e}")
     try:
         from google.auth.transport.requests import AuthorizedSession
         from google.oauth2 import service_account
@@ -1745,8 +1789,10 @@ def format_gsc_report(terms: list[dict[str, Any]], priority: list[dict[str, Any]
         return "\n".join(lines)
     lines.append("・紹介文を書く優先リスト（表示が多く、順位が伸ばせる範囲）:")
     for i, t in enumerate(priority[:10], start=1):
-        qs = " / ".join(q["q"] for q in t["q"][:3])
+        # 作品タイトルそのままの長い検索語で Discord の文字数を使い切らないよう、短く切る
+        qs = " / ".join(q["q"][:24] + ("…" if len(q["q"]) > 24 else "") for q in t["q"][:2])
         lines.append(f"　{i}. {kind[t['type']]} {t['name']}: 表示 {t['imp']} ／ 順位 {t['pos']}" + (f" ／ 検索語: {qs}" if qs else ""))
+    lines.append("　（名前が年齢・学校・近親・同意のない行為を連想させるページは、このリストから除いています）")
     lines.append("　→ WordPress 管理画面 → AVハブ → 各紹介文タブの「検索表示順」で、同じ順に書けます")
     return "\n".join(lines)
 
