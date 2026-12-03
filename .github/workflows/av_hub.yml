@@ -6,15 +6,16 @@ on:
     - cron: '0 8 * * *'     # 毎日 17:00 JST 同期（新着の追加取り込み）
     - cron: '30 21 * * *'   # 毎日 06:30 JST Bluesky 投稿（05:00 の同期が終わったあと）
     - cron: '0 23 * * 0'    # 毎週月曜 08:00 JST 計測レポート（直近7日。DISCORD_WEBHOOK_URL があれば Discord へ）
+    - cron: '30 23 * * 0'   # 毎週月曜 08:30 JST Search Console の集計（紹介文を書く優先リスト。GSC_SERVICE_ACCOUNT_JSON が無ければ失敗するので、未設定の間はこの行を消す）
   workflow_dispatch:
     inputs:
       command:
-        description: 'sync=同期 / check=WordPress接続の診断 / cats=カテゴリ設定の確認 / bluesky=Bluesky投稿 / intro=紹介文CSVの取り込み / report=クリック計測レポート'
+        description: 'sync=同期 / check=WordPress接続の診断 / cats=カテゴリ設定の確認 / bluesky=Bluesky投稿 / intro=紹介文CSVの取り込み / report=クリック計測レポート / gsc=Search Consoleの集計'
         type: choice
         default: sync
-        options: [sync, check, cats, bluesky, intro, report]
+        options: [sync, check, cats, bluesky, intro, report, gsc]
       dry_run:
-        description: 'true=WordPressへ送らず・投稿せず、確認だけ（sync / bluesky / intro / report。check と cats には無関係）。本番は false'
+        description: 'true=WordPressへ送らず・投稿せず、確認だけ（sync / bluesky / intro / report / gsc。check と cats には無関係）。本番は false'
         type: boolean
         default: true
       mode:
@@ -35,6 +36,10 @@ on:
         description: '[report] 集計する日数（1〜90）'
         type: string
         default: '7'
+      gsc_days:
+        description: '[gsc] 集計する日数（1〜90）'
+        type: string
+        default: '28'
       file:
         description: '[intro] CSVのパス（リポジトリ内）'
         type: string
@@ -58,7 +63,7 @@ permissions:
 
 # 同じ処理が重なると、同じ日のランキングを上書きし合ったり二重投稿になるため、種類ごとに1本ずつ実行する
 concurrency:
-  group: av-hub-${{ github.event.inputs.command || (github.event.schedule == '30 21 * * *' && 'bluesky' || (github.event.schedule == '0 23 * * 0' && 'report' || 'sync')) }}
+  group: av-hub-${{ github.event.inputs.command || (github.event.schedule == '30 21 * * *' && 'bluesky' || (github.event.schedule == '0 23 * * 0' && 'report' || (github.event.schedule == '30 23 * * 0' && 'gsc' || 'sync'))) }}
   cancel-in-progress: false
 
 jobs:
@@ -88,6 +93,7 @@ jobs:
             case "$SCHEDULE" in
               "30 21 * * *") cmd=bluesky ;;
               "0 23 * * 0")  cmd=report ;;
+              "30 23 * * 0") cmd=gsc ;;
               *)             cmd=sync ;;
             esac
           else
@@ -113,6 +119,7 @@ jobs:
           IN_TOP: ${{ github.event.inputs.top }}
           IN_OVERWRITE: ${{ github.event.inputs.overwrite }}
           IN_REPORT_DAYS: ${{ github.event.inputs.report_days }}
+          IN_GSC_DAYS: ${{ github.event.inputs.gsc_days }}
           # --- 必須 Secrets ---
           DMM_API_ID: ${{ secrets.DMM_API_ID }}
           DMM_AFFILIATE_ID: ${{ secrets.DMM_AFFILIATE_ID }}
@@ -122,7 +129,12 @@ jobs:
           BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
           BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GSC_SERVICE_ACCOUNT_JSON: ${{ secrets.GSC_SERVICE_ACCOUNT_JSON }}
           # --- 任意 Variables（未設定なら av_hub.py の既定値）---
+          GSC_SITE: ${{ vars.GSC_SITE }}
+          GSC_MIN_IMP: ${{ vars.GSC_MIN_IMP }}
+          GSC_POS_MIN: ${{ vars.GSC_POS_MIN }}
+          GSC_POS_MAX: ${{ vars.GSC_POS_MAX }}
           EXTRA_EXCLUDE: ${{ vars.EXTRA_EXCLUDE }}
           FOCUS_KEYWORDS: ${{ vars.FOCUS_KEYWORDS }}
           RANK_TOP_N: ${{ vars.RANK_TOP_N }}
@@ -152,8 +164,11 @@ jobs:
           if [ "$COMMAND" = "report" ] && [ -n "$IN_REPORT_DAYS" ]; then
             args+=(--days "$IN_REPORT_DAYS")
           fi
+          if [ "$COMMAND" = "gsc" ] && [ -n "$IN_GSC_DAYS" ]; then
+            args+=(--days "$IN_GSC_DAYS")
+          fi
           case "$COMMAND" in
-            sync|bluesky|intro|report)
+            sync|bluesky|intro|report|gsc)
               if [ "$IN_DRY_RUN" = "true" ]; then args+=(--dry-run); fi ;;
           esac
           python av_hub.py "${args[@]}"
@@ -176,7 +191,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: レポートを保存（Artifacts からダウンロード可）
-        if: always() && steps.plan.outputs.command == 'report'
+        if: always() && (steps.plan.outputs.command == 'report' || steps.plan.outputs.command == 'gsc')
         uses: actions/upload-artifact@v4
         with:
           name: report
